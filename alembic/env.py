@@ -1,6 +1,17 @@
-from app.core.config import settings
-from app.db.base import Base
-from app.models import IOCRecord, ExternalAPIFailureLog, LookupRequest  # noqa: F401 — registers models with metadata
+"""
+Alembic Environment Configuration
+===================================
+
+Points Alembic at the shared models so ``autogenerate`` can detect
+schema changes across both services (API + Collector).
+"""
+
+from shared.config import SharedSettings
+from shared.db import Base
+
+# Register all shared models with the metadata so autogenerate can see them
+from shared.models.ioc_record import IOCRecord  # noqa: F401
+from shared.models.external_api_failure_log import ExternalAPIFailureLog  # noqa: F401
 
 from logging.config import fileConfig
 
@@ -14,7 +25,8 @@ from alembic import context
 
 config = context.config
 
-config.set_main_option("sqlalchemy.url", settings.database_url)
+_settings = SharedSettings()
+config.set_main_option("sqlalchemy.url", _settings.database_url)
 
 # Interpret the config file for Python logging.
 # This line sets up loggers basically.
@@ -23,14 +35,7 @@ if config.config_file_name is not None:
 
 # add your model's MetaData object here
 # for 'autogenerate' support
-# from myapp import mymodel
-# target_metadata = mymodel.Base.metadata
 target_metadata = Base.metadata
-
-# other values from the config, defined by the needs of env.py,
-# can be acquired:
-# my_important_option = config.get_main_option("my_important_option")
-# ... etc.
 
 
 def run_migrations_offline() -> None:

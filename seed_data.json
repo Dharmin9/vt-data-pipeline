@@ -1,0 +1,38 @@
+{
+  "domain": [
+    "google.com",
+    "facebook.com",
+    "github.com",
+    "example.com",
+    "cloudflare.com",
+    "amazon.com",
+    "microsoft.com",
+    "apple.com",
+    "twitter.com",
+    "linkedin.com"
+  ],
+  "ip": [
+    "8.8.8.8",
+    "1.1.1.1",
+    "208.67.222.222",
+    "9.9.9.9",
+    "149.112.112.112",
+    "76.76.2.0",
+    "94.140.14.14",
+    "185.228.168.9",
+    "64.6.64.6",
+    "77.88.8.8"
+  ],
+  "file": [
+    "d41d8cd98f00b204e9800998ecf8427e",
+    "da39a3ee5e6b4b0d3255bfef95601890afd80709",
+    "44d88612fea8a8f36de82e1278abb02f",
+    "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f",
+    "131f95c51cc819465fa1797f6ccacf9d494aaaff46fa3eac73ae63ffbdfd8267",
+    "3395856ce81f2b7382dee72602f798b642f14140",
+    "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b",
+    "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a",
+    "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
+    "4e07408562bedb8b60ce05c1decfe3ad16b72230967de01f640b7e4729b49fce"
+  ]
+}

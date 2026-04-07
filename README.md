@@ -1,651 +1,440 @@
-# 🛡️ VT Lookup Service
+# 🛡️ VT Lookup Service — V2
 
-**A generic, scalable Indicator of Compromise (IOC) lookup service built with FastAPI and VirusTotal API v3.**
+**A two-service IOC threat intelligence platform built with FastAPI, APScheduler, PostgreSQL, and Redis.**
 
-Supports real-time threat intelligence lookups for **domains**, **IP addresses**, and **file hashes** — with multi-tier caching, data freshness control, and a clean REST API designed for easy extension to new IOC types.
-
----
-
-## Table of Contents
-
-- [Architecture](#architecture)
-- [Design Philosophy](#design-philosophy)
-- [Data Models](#data-models)
-- [API Endpoints](#api-endpoints)
-- [How It Works](#how-it-works)
-- [Setup Guide](#setup-guide)
-- [Configuration](#configuration)
-- [Testing](#testing)
-- [Best Practices Followed](#best-practices-followed)
-- [Scalability & Flexibility](#scalability--flexibility)
-- [Future Enhancements](#future-enhancements)
+Supports real-time lookups for **domains**, **IP addresses**, and **file hashes** — with an advanced Redis-first caching architecture designed to **shield the database** from high-volume query storms.
 
 ---
 
 ## Architecture
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                        FastAPI Application                       │
-│                                                                  │
-│  ┌──────────┐   ┌──────────┐   ┌──────────┐                    │
-│  │ /lookups │   │ /refresh │   │ /health  │                    │
-│  └────┬─────┘   └────┬─────┘   └──────────┘                    │
-│       │               │                                          │
-│       ▼               ▼                                          │
-│  ┌─────────────────────────────────────────────────────────┐    │
-│  │                   Service Layer                          │    │
-│  │  LookupService (cache→DB→VT)  │  RefreshService (VT)    │    │
-│  └────────┬──────────────────────────┬─────────────────────┘    │
-│           │                          │                           │
-│     ┌─────▼─────┐ ┌────────┐  ┌─────▼──────┐                   │
-│     │  Cache     │ │  IOC   │  │ VT Client  │                   │
-│     │  Service   │ │  Repo  │  │ (httpx)    │                   │
-│     └─────┬─────┘ └───┬────┘  └─────┬──────┘                   │
-│           │           │              │                           │
-└───────────┼───────────┼──────────────┼───────────────────────────┘
-            │           │              │
-       ┌────▼────┐ ┌────▼─────┐  ┌────▼──────────────┐
-       │  Redis  │ │ Postgres │  │ VirusTotal API v3  │
-       │ (cache) │ │   (DB)   │  │   (provider)       │
-       └─────────┘ └──────────┘  └────────────────────┘
+                    ┌──────────────┐
+                    │   Clients    │
+                    └──────┬───────┘
+                           │  GET /api/v1/lookups/{type}/{id}
+                           ▼
+              ┌────────────────────────┐
+              │   API Service (FastAPI) │
+              │                        │
+              │  Rate Limit → Cache    │
+              │  → DB → 404+Enqueue   │
+              │  → Hot-Miss Detect    │
+              └──────┬─────┬───────────┘
+                     │     │
+            ┌────────▼─┐ ┌─▼──────────┐
+            │  Redis   │ │ PostgreSQL  │
+            │ (Shield) │ │ (Source of  │
+            │          │ │   Truth)    │
+            └────────▲─┘ └─▲──────────┘
+                     │     │
+              ┌──────┴─────┴───────────┐
+              │  Background Collector   │
+              │  (APScheduler)          │
+              │                        │
+              │  Job 1: Seed Collect   │
+              │  Job 2: Queue Process  │
+              │  Job 3: Stale Refresh  │
+              └────────────┬───────────┘
+                           │
+                    ┌──────▼───────┐
+                    │ VirusTotal   │
+                    │ API v3       │
+                    └──────────────┘
 ```
 
-### Layer Breakdown
+### Two Independent Services
 
-| Layer | Files | Responsibility |
+| Service | Role | Command |
 |---|---|---|
-| **Routes** | `app/api/v1/routes/` | HTTP endpoint definitions, request validation, response formatting |
-| **Services** | `app/services/` | Core business logic, orchestration of cache/DB/provider |
-| **Repository** | `app/repositories/` | Database access (CRUD), decoupled from business logic |
-| **Client** | `app/clients/` | External API communication (VirusTotal) |
-| **Cache** | `app/services/cache_service.py` | Redis read/write with graceful degradation |
-| **Parser** | `app/services/parser_service.py` | Raw VT response → normalized DB-ready dict |
-| **Validators** | `app/utils/validators.py` | IOC format validation (domain, IP, hash) |
-| **Models** | `app/models/` | SQLAlchemy ORM definitions |
-| **Schemas** | `app/schemas/` | Pydantic response serialization |
+| **API Service** (`api/`) | Read-only. Serves data from DB & Redis cache. Never calls VT directly. | `uvicorn api.main:app --port 8000` |
+| **Background Collector** (`collector/`) | Write-only. Fetches from VT on schedules, writes to DB. | `python -m collector.main` |
+
+The **only** shared resource is PostgreSQL. Redis is shared for queue + trending reads.
 
 ---
 
-## Design Philosophy
+## Why Redis? — The Database Shield Philosophy
 
-### Generic IOC Model (Single Table)
+Traditional caching uses Redis as a "faster read layer" to reduce response latency. **We took a fundamentally different approach.**
 
-Instead of creating separate tables for domains, IPs, and files, the system uses **one `ioc_records` table** with:
+In our architecture, Redis is the **operational shield** for PostgreSQL — its primary job is to **protect the database from traffic storms**, not just speed up reads.
 
-- **Common columns** for fields shared across all IOC types (reputation, votes, timestamps)
-- **`normalized_summary` JSON** for type-specific extracted fields
-- **`raw_payload` JSON** for the complete unmodified provider response
+### The Problem We Solved
 
-**Why?** This avoids schema churn when adding new IOC types. Adding "URL" support, for example, requires zero schema migrations — just a new parser function and validator.
+Consider a scenario: a major botnet is discovered, and thousands of security analysts simultaneously query the same malicious IP. Without Redis:
+- **Read stampede**: PostgreSQL absorbs thousands of identical `SELECT` queries per second
+- **Write explosion**: Every miss generates an `INSERT` into a queue table, causing row-level locks
+- **Counter contention**: Tracking "how popular is this IOC?" requires `UPDATE` with locking
 
-### Multi-Tier Resolution
+### What Redis Achieves for Us
 
-```
-Request → Cache (Redis) → Database (PostgreSQL) → Provider (VirusTotal)
-                ↑                    ↑                      │
-                └────────────────────┴──────── populate ────┘
-```
-
-Each tier acts as a fallback:
-1. **Cache hit** → instant response (~1ms)
-2. **DB hit (fresh)** → fast response (~5ms), repopulates cache
-3. **Provider call** → slower (~500ms-2s), saves to DB + cache
-
-### Unified Lookup with `stored_only` Mode
-
-Instead of separate "lookup" and "report" endpoints, the lookup endpoint supports a `stored_only` query parameter:
-
-- **`stored_only=false`** (default) — full resolution: cache → DB → VT
-- **`stored_only=true`** — stored data only: cache → DB, returns 404 if not found. Never calls the external provider.
-
-This keeps the API surface minimal while supporting both use cases.
-
-### Graceful Degradation
-
-Redis is **optional**. If Redis is down, the cache layer logs a warning and continues — the app falls back to DB → Provider with zero code changes.
-
----
-
-## Data Models
-
-### `ioc_records` — Primary Storage
-
-The core table storing all IOC analysis data:
-
-```
-┌───────────────────────────────────────────────────────────────┐
-│                        ioc_records                             │
-├───────────────────────┬───────────────────────────────────────┤
-│ id                    │ Primary key (auto-increment)          │
-│ ioc_type              │ "domain" | "ip" | "file" (indexed)    │
-│ identifier            │ The IOC value (indexed)               │
-│ provider_name         │ "virustotal" (extensible)             │
-├───────────────────────┼───────────────────────────────────────┤
-│ reputation            │ Provider reputation score             │
-│ harmless_votes        │ ┐                                     │
-│ malicious_votes       │ │ Last analysis results               │
-│ suspicious_votes      │ │ (per-engine verdict breakdown)      │
-│ undetected_votes      │ │                                     │
-│ timeout_votes         │ ┘                                     │
-│ total_votes_harmless  │ ┐ Community vote totals               │
-│ total_votes_malicious │ ┘                                     │
-│ last_analysis_date    │ Unix timestamp                        │
-│ last_modification_date│ Unix timestamp                        │
-├───────────────────────┼───────────────────────────────────────┤
-│ normalized_summary    │ JSON — type-specific fields (below)   │
-│ raw_payload           │ JSON — full VT response               │
-├───────────────────────┼───────────────────────────────────────┤
-│ created_at            │ Row creation timestamp                │
-│ updated_at            │ Last update (used for freshness)      │
-├───────────────────────┼───────────────────────────────────────┤
-│ UNIQUE(ioc_type, identifier)  │ Composite natural key         │
-└───────────────────────┴───────────────────────────────────────┘
-```
-
-#### `normalized_summary` by IOC Type
-
-**Domain:**
-```json
-{
-  "registrar": "MarkMonitor Inc.",
-  "tld": "com",
-  "creation_date": "1997-09-15T07:00:00+00:00",
-  "last_update_date": "2024-08-02T02:17:33+00:00",
-  "expiration_date": "2028-09-14T04:00:00+00:00"
-}
-```
-
-**IP:**
-```json
-{
-  "asn": 15169,
-  "network": "8.8.8.0/24",
-  "country": "US",
-  "continent": "NA",
-  "as_owner": "Google LLC"
-}
-```
-
-**File:**
-```json
-{
-  "md5": "...",
-  "sha1": "...",
-  "sha256": "...",
-  "meaningful_name": "setup.exe",
-  "size": 12345,
-  "type_tag": "peexe"
-}
-```
-
-### `external_api_failure_logs` — Failure Auditing (Active)
-
-Records failed external API calls (e.g., VirusTotal returning 4xx/5xx) for debugging and monitoring. Integrates automatically with `LookupService` and `RefreshService`.
-
-| Column | Purpose |
-|---|---|
-| `provider_name` | Which provider failed (e.g., "virustotal") |
-| `ioc_type` | Which IOC type was being looked up |
-| `endpoint` | The full URL or endpoint path called |
-| `lookup_value` | The identifier that triggered the failure |
-| `status_code` | HTTP status code (None if connection failed) |
-| `error_message` | Human-readable error description |
-| `error_payload` | Raw error response body (JSON) |
-
-### `lookup_requests` — Audit Trail (Active)
-
-Tracks every single lookup request for full observability of cache performance and usage patterns.
-
-| Column | Purpose |
-|---|---|
-| `lookup_type` | IOC type looked up |
-| `lookup_value` | The identifier |
-| `source` | Where result came from (cache, database, provider) |
-| `status` | success, failed, not_found, etc. |
-| `was_cache_hit` | Boolean (performance tracking) |
-| `requested_at` | Timestamp |
-
----
-
-## API Endpoints
-
-### Lookup — `GET /api/v1/lookups/{ioc_type}/{value}`
-
-**Resolves an IOC through cache → DB → provider.**
-
-| Query Parameter | Type | Default | Description |
+| Redis Feature | Problem Solved | How | Redis Key |
 |---|---|---|---|
-| `stored_only` | bool | `false` | If `true`, only return cached/stored data — never call VT. Returns 404 if not stored. |
+| **Payload Cache** | Read stampede on hot IOCs | Only trending IOCs are cached; cold data stays in DB only | `ioc:cache:{type}:{id}` |
+| **Trending Counters** | Counter contention on DB rows | Atomic `INCR` + auto-`EXPIRE` — no locks, no DB writes | `ioc:trend:{type}:{id}` |
+| **Missing IOC Queue** | Write explosion from user misses | `ZINCRBY` on a Sorted Set — 10,000 identical requests = 1 entry with score 10,000 | `missing_queue` |
+| **Rate Limiting** | API abuse protection | Per-IP fixed-window counters with `INCR` + `EXPIRE` | `ratelimit:{ip}` |
+| **Hot-Miss Fetch Lock** | Duplicate VT calls under concurrency | `SET NX EX` atomic lock — only 1 thread fetches from VT | `ioc:fetching:{type}:{id}` |
+
+### Smart Caching Rules
+
+1. **Every lookup increments a trending counter** — regardless of cache hit/miss
+2. **DB results are promoted to Redis cache ONLY when trending** — hits ≥ `TRENDING_THRESHOLD` within window T
+3. **Non-trending IOCs are never cached** — cold data stays in PostgreSQL, saving expensive Redis RAM
+4. **Unknown IOCs are deduplicated atomically** — `ZINCRBY` ensures zero duplicate queue entries
+5. **Hot-miss detection triggers immediate fetch** — when score ≥ `HOT_MISS_THRESHOLD`, a background thread fetches from VT instantly
+
+### Measurable Improvements
+
+| Metric | Without Redis (V1) | With Redis Shield (V2) |
+|---|---|---|
+| DB reads for trending IOC (1000 req/min) | 1,000 queries/min | 1 query (then cached) |
+| DB writes for queue (same missing IOC × 1000) | 1,000 `INSERT` rows | 0 (Redis ZSET absorbs) |
+| Counter tracking | `UPDATE` with row locks | Atomic `INCR` (lock-free) |
+| Response for hot cached IOC | ~15ms (DB round-trip) | ~1ms (Redis in-memory) |
+| Duplicate VT calls on hot-miss | Possible race condition | Impossible (SET NX lock) |
+
+---
+
+## Hot-Miss Priority Fetch
+
+When multiple users request the same unknown IOC within a short window, the system detects this "hot miss" pattern and **triggers an immediate VT fetch** — instead of making all users wait for the next scheduled queue job (up to 2 minutes).
+
+### How It Works
+
+```
+User A → API → 404 + enqueue (score=1) → normal 404
+User B → API → 404 + enqueue (score=2) → normal 404
+User C → API → 404 + enqueue (score=3) → score >= HOT_MISS_THRESHOLD!
+                                           ↓
+                                    Acquire Redis lock (SET NX EX)
+                                    Only 1 thread wins the lock
+                                           ↓
+                                    Background thread:
+                                    VT fetch → DB upsert → Redis cache
+                                    → Reset trending counter → Release lock
+                                           ↓
+User D → API → Redis cache HIT → 200 ✅ (served from cache)
+```
+
+**Key safety guarantees:**
+- Redis `SET NX EX` lock prevents duplicate VT calls even under 1000 concurrent requests
+- Lock auto-expires after 60 seconds (no deadlocks)
+- Trending counter resets to 0 after fetch (fresh start)
+- Existing scheduled `process_queue` job is completely unaffected
+
+---
+
+## Background Collector Jobs
+
+| Job | Trigger | What It Does |
+|---|---|---|
+| **Job 1: Seed Collector** | Every `COLLECTOR_SEED_INTERVAL_SECONDS` | Fetches VT data for active IOCs (`is_active=True`), stalest first |
+| **Job 2: Queue Processor** | Every `COLLECTOR_QUEUE_INTERVAL_SECONDS` | Pops from Redis missing queue, fetches from VT, applies smart storage |
+| **Job 3: Stale Refresher** | Every `COLLECTOR_REFRESH_INTERVAL_SECONDS` | Refreshes DB records older than `DATA_FRESHNESS_HOURS`, updates cache if cached |
+
+All jobs fire immediately on startup, then repeat at their configured intervals.
+
+### VT Free-Tier Rate Limit
+
+VirusTotal's free tier allows only **4 requests per minute**. The collector enforces this via a dynamic delay:
+
+```
+Delay = 60 / VT_MAX_REQS_PER_MIN = 60 / 4 = 15 seconds between requests
+```
+
+This is configurable. If you upgrade to a paid tier (e.g. 1000 req/min), simply change `VT_MAX_REQS_PER_MIN=1000` in `.env` and restart.
+
+---
+
+## Data Model
+
+### `ioc_records` (Unified Table)
+
+| Column | Type | Purpose |
+|---|---|---|
+| `ioc_type` | VARCHAR(50) | "domain", "ip", or "file" |
+| `identifier` | VARCHAR(512) | The IOC value |
+| `reputation` | INTEGER | VT reputation score |
+| `*_votes` | INTEGER | Analysis verdict breakdown |
+| `normalized_summary` | JSON | Type-specific fields (ASN, registrar, file hashes, etc.) |
+| `raw_payload` | JSON | Full VT response (audit trail) |
+| `is_active` | BOOLEAN | If `True`, collector periodically refreshes this IOC |
+| `priority` | INTEGER | Ordering hint for collection scheduling |
+| `last_collected_at` | TIMESTAMP | When the collector last fetched this from VT |
+| `created_at` / `updated_at` | TIMESTAMP | Auto-managed timestamps |
+
+### `external_api_failure_logs`
+
+Logs every failed VT API call with provider, endpoint, status code, and error payload for debugging and audit.
+
+---
+
+## API Endpoints & URLs
+
+### Health Check
+```
+GET http://localhost:8000/api/v1/health
+```
+
+### IOC Lookup
+
+```
+GET http://localhost:8000/api/v1/lookups/{ioc_type}/{value}
+```
+
+**Supported IOC types:** `domain`, `ip`, `file`
+
+**Example URLs:**
+```
+GET http://localhost:8000/api/v1/lookups/domain/google.com
+GET http://localhost:8000/api/v1/lookups/domain/facebook.com
+GET http://localhost:8000/api/v1/lookups/ip/8.8.8.8
+GET http://localhost:8000/api/v1/lookups/ip/1.1.1.1
+GET http://localhost:8000/api/v1/lookups/file/d41d8cd98f00b204e9800998ecf8427e
+```
+
+**Response Codes:**
+
+| Code | Meaning | Example |
+|---|---|---|
+| `200` | Data found | `{"source": "cache", "data": {...}}` or `{"source": "database", "data": {...}}` |
+| `404` | Not yet collected | `{"message": "IOC not yet collected. Queued for background collection.", "queued": true}` |
+| `422` | Invalid format | Invalid IOC type, domain, IP, or hash format |
+| `429` | Rate limited | Too many requests from this IP |
+
+### Interactive Docs
+```
+http://localhost:8000/docs      ← Swagger UI
+http://localhost:8000/redoc     ← ReDoc
+```
+
+---
+
+## Testing
+
+### Unit Tests (56 tests)
 
 ```bash
-# Domain lookup (full resolution: cache → DB → VT)
+source venv/bin/activate
+pytest tests/ -v
+```
+
+### Full QA Regression (37 E2E tests)
+
+```bash
+# Requires API running on localhost:8000 and Redis/PostgreSQL running
+python test_qa_full.py
+```
+
+Covers all 7 areas: VT connectivity, collector (domain/IP/file), caching promotion, API flows, scheduler jobs, hot-miss fetch, and failure logging.
+
+### Manual Test Steps
+
+**Step 1: Start services**
+```bash
+# Terminal 1
+uvicorn api.main:app --port 8000
+
+# Terminal 2
+python -m collector.main
+```
+
+**Step 2: Test API health**
+```bash
+curl http://localhost:8000/api/v1/health
+# Expected: {"status": "healthy"}
+```
+
+**Step 3: Test DB hit (after collector runs)**
+```bash
 curl http://localhost:8000/api/v1/lookups/domain/google.com
-
-# IP lookup
-curl http://localhost:8000/api/v1/lookups/ip/8.8.8.8
-
-# File hash lookup
-curl http://localhost:8000/api/v1/lookups/file/e3b0c44298fc1c149afbf4c8996fb924...
-
-# Stored data only — never calls VT (replaces old "report" endpoint)
-curl http://localhost:8000/api/v1/lookups/domain/google.com?stored_only=true
+# Expected: 200, source=database (first hit) or source=cache (if trending)
 ```
 
-**Response:**
-```json
-{
-  "source": "provider",
-  "data": {
-    "ioc_type": "domain",
-    "identifier": "google.com",
-    "provider_name": "virustotal",
-    "reputation": 689,
-    "harmless_votes": 66,
-    "malicious_votes": 0,
-    "normalized_summary": {
-      "registrar": "MarkMonitor Inc.",
-      "tld": "com"
-    }
-  }
-}
+**Step 4: Test cache promotion (hit 5+ times)**
+```bash
+for i in {1..6}; do curl -s http://localhost:8000/api/v1/lookups/domain/google.com | jq .source; done
+# Expected: "database" → "database" → ... → "cache" (after threshold)
 ```
 
-### Refresh — `POST /api/v1/refresh/{ioc_type}/{value}`
+**Step 5: Test 404 + enqueue (unknown IOC)**
+```bash
+curl http://localhost:8000/api/v1/lookups/domain/never-seen-before.xyz
+# Expected: 404, {"queued": true}
+```
 
-**Forces a fresh fetch from VirusTotal**, bypassing cache and DB freshness. Use sparingly — each call uses API quota.
+**Step 6: Test hot-miss (hit same unknown IOC 3+ times)**
+```bash
+for i in {1..4}; do curl -s http://localhost:8000/api/v1/lookups/domain/spotify.com; sleep 0.5; done
+sleep 3
+curl http://localhost:8000/api/v1/lookups/domain/spotify.com
+# Expected: 200, source=cache (hot-miss triggered immediate VT fetch)
+```
 
-### Health — `GET /api/v1/health`
+**Step 7: Test validation**
+```bash
+curl http://localhost:8000/api/v1/lookups/url/example.com      # 422 - invalid type
+curl http://localhost:8000/api/v1/lookups/ip/999.999.999.999    # 422 - invalid IP
+curl http://localhost:8000/api/v1/lookups/file/not-a-hash       # 422 - invalid hash
+```
 
-Simple health check endpoint.
+**Step 8: Verify failure logs**
+```bash
+psql -U postgres -d vt_lookup_db_2 -c "SELECT provider_name, ioc_type, status_code, lookup_value FROM external_api_failure_logs;"
+```
+
+**Step 9: Verify Redis state**
+```bash
+redis-cli KEYS "ioc:*"           # See all cache + trend keys
+redis-cli ZRANGE missing_queue 0 -1 WITHSCORES   # See missing queue
+```
 
 ---
 
-## How It Works
-
-### Lookup Flow (step by step)
+## Project Structure
 
 ```
-Client Request
-     │
-     ▼
-┌─ Validate IOC type ∈ {domain, ip, file} ──── 422 if invalid
+vt_lookup_service/
+├── api/                     # API Service (read-only)
+│   ├── main.py              # FastAPI app entry point
+│   ├── config.py            # API-specific settings
+│   ├── dependencies.py      # DB + Redis dependency injection
+│   ├── schemas.py           # Pydantic response models
+│   ├── routes/
+│   │   ├── health.py        # GET /api/v1/health
+│   │   └── lookups.py       # GET /api/v1/lookups/{type}/{value}
+│   ├── services/
+│   │   ├── lookup_service.py # Cache→DB→Enqueue→Hot-Miss flow
+│   │   └── hot_fetch.py     # Background thread VT fetch (hot-miss)
+│   └── middleware/
+│       └── __init__.py
 │
-├─ Validate identifier format ────────────────── 422 if invalid
-│   (domain regex / ipaddress module / hash regex)
+├── collector/               # Background Collector
+│   ├── main.py              # Entry point (seed + scheduler)
+│   ├── config.py            # VT rate limits, intervals
+│   ├── scheduler.py         # APScheduler setup (3 jobs)
+│   ├── seed_loader.py       # seed_data.json → DB
+│   ├── clients/
+│   │   └── __init__.py      # Sync VT HTTP client
+│   ├── services/
+│   │   └── __init__.py      # IOC payload parser
+│   └── tasks/
+│       ├── collect_targets.py  # Job 1: seed collection
+│       ├── process_queue.py    # Job 2: Redis queue processing
+│       └── refresh_stale.py    # Job 3: stale data refresh
 │
-├─ Check Redis cache ─── HIT ──────────────────▶ Return (source=cache)
+├── shared/                  # Shared between services
+│   ├── config.py            # DB connection settings
+│   ├── constants.py         # IOCType, LookupSource
+│   ├── redis_manager.py     # Core Redis abstraction (5 modules)
+│   ├── db/
+│   │   ├── __init__.py      # SQLAlchemy Base
+│   │   └── session.py       # SessionLocal factory
+│   └── models/
+│       ├── __init__.py      # TimestampMixin
+│       ├── ioc_record.py    # Unified IOC + scheduling model
+│       └── external_api_failure_log.py
 │
-├─ Check PostgreSQL ───┬─ stored_only=true ────▶ Return (source=database)
-│                      │                          OR 404 if not found
-│                      └─ stored_only=false ───▶ Return if FRESH
-│                         (updated_at within       + repopulate cache
-│                          data_freshness_hours)
-│
-├─ stored_only=true? ─── YES ──────────────────▶ Return 404
-│
-├─ Call VirusTotal API ─── !200 ───────────────▶ Return error
-│
-├─ Parse response (common + type-specific fields)
-│
-├─ Save/update in PostgreSQL
-│
-├─ Set Redis cache (with TTL)
-│
-└─ Return (source=provider)
+├── tests/                   # 56 Pytest unit tests
+├── alembic/                 # DB migrations
+├── seed_data.json           # 30 initial IOC targets
+├── test_qa_full.py          # 37-test E2E QA regression suite
+├── CHANGELOG.md
+├── requirements.txt
+└── .env                     # All configuration
 ```
-
-### Parser Architecture
-
-```
-parse_ioc_payload(ioc_type, raw_vt_response)
-     │
-     ├── _parse_common_fields()    → reputation, votes, dates, raw_payload
-     │
-     └── _SUMMARY_PARSERS[ioc_type]()
-              ├── _parse_domain_summary()  → registrar, tld, whois dates
-              ├── _parse_ip_summary()      → asn, network, country
-              └── _parse_file_summary()    → md5, sha256, size, type_tag
-```
-
-Adding a new IOC type requires:
-1. Add a `_parse_<type>_summary()` function
-2. Add an entry to `_SUMMARY_PARSERS` dict
-3. Add a validator in `validators.py`
-4. Add a VT resource path in `VT_RESOURCE_PATHS`
-
-**That's it — no model changes, no schema migrations, no new tables.**
 
 ---
 
 ## Setup Guide
 
 ### Prerequisites
+- Python 3.12+
+- PostgreSQL (running)
+- Redis (running)
+- VirusTotal API key ([free signup](https://www.virustotal.com/gui/join-us))
 
-- **Python** 3.12+
-- **PostgreSQL** (running locally or in Docker)
-- **Redis** (optional — app works without it, with graceful fallback)
-- **VirusTotal API key** ([get one here](https://www.virustotal.com/gui/join-us))
-
-### 0. Running Infrastructure (PostgreSQL & Redis)
-
-You can run the required infrastructure either via Docker (recommended) or as native services.
-
-#### A. Using Docker (easiest)
+### Installation
 
 ```bash
-# Start PostgreSQL
-docker run --name vt-postgres \
-  -e POSTGRES_USER=postgres \
-  -e POSTGRES_PASSWORD=admin \
-  -e POSTGRES_DB=vt_lookup_db \
-  -p 5432:5432 -d postgres
-
-# Start Redis
-docker run --name vt-redis -p 6379:6379 -d redis
-```
-
-#### B. Native Installation (macOS w/ Homebrew)
-
-```bash
-# Start PostgreSQL
-brew services start postgresql
-createdb vt_lookup_db
-
-# Start Redis
-brew services start redis
-```
-
-### 1. Clone & Virtual Environment
-
-```bash
+# Clone and setup
 git clone <repo-url>
 cd vt_lookup_service
-
-python3 -m venv venv
+python -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
-```
 
-### 2. Environment Variables
-
-Create a `.env` file in the project root:
-
-```env
-APP_NAME=VT Lookup Service
-APP_ENV=development
-APP_DEBUG=True
-
-DB_HOST=localhost
-DB_PORT=5432
-DB_NAME=vt_lookup_db
-DB_USER=postgres
-DB_PASSWORD=your_password
-
-VT_API_KEY=your_virustotal_api_key
-VT_BASE_URL=https://www.virustotal.com/api/v3
-VT_TIMEOUT=15
-
-# Optional (defaults shown)
-REDIS_HOST=localhost
-REDIS_PORT=6379
-CACHE_TTL_SECONDS=300
-DATA_FRESHNESS_HOURS=24
-```
-
-### 3. Database Setup
-
-```bash
-# Create the PostgreSQL database
-createdb vt_lookup_db
+# Configure
+cp env.example .env
+# Edit .env with your DB credentials and VT API key
 
 # Run migrations
 alembic upgrade head
 ```
 
-### 4. Start the Server
+### Running
 
 ```bash
-uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+# Terminal 1: API Service
+uvicorn api.main:app --reload --port 8000
+
+# Terminal 2: Background Collector
+python -m collector.main
 ```
-
-### 5. Verify
-
-```bash
-# Health check
-curl http://localhost:8000/api/v1/health
-
-# First lookup (hits VirusTotal)
-curl http://localhost:8000/api/v1/lookups/domain/google.com
-```
-
-OpenAPI docs available at: `http://localhost:8000/docs`
 
 ---
 
 ## Configuration
 
+All parameters are driven by `.env` environment variables:
+
 | Variable | Default | Description |
 |---|---|---|
-| `DB_HOST` | — | PostgreSQL host (required) |
-| `DB_PORT` | `5432` | PostgreSQL port |
-| `DB_NAME` | — | Database name (required) |
-| `DB_USER` | — | Database user (required) |
-| `DB_PASSWORD` | — | Database password (required) |
-| `VT_API_KEY` | — | VirusTotal API key (required) |
-| `VT_BASE_URL` | `https://www.virustotal.com/api/v3` | VT API base URL |
-| `VT_TIMEOUT` | `15` | HTTP timeout in seconds |
-| `REDIS_HOST` | `localhost` | Redis host |
-| `REDIS_PORT` | `6379` | Redis port |
-| `CACHE_TTL_SECONDS` | `300` | Redis cache TTL (5 minutes) |
-| `DATA_FRESHNESS_HOURS` | `24` | How long DB records are considered "fresh" |
-
----
-
-## Testing
-
-The project uses **pytest** with mocked dependencies for fast, isolated tests that don't require a running database or Redis instance.
-
-### Running Tests
-
-```bash
-# Run all tests with verbose output
-pytest tests/ -v
-
-# Run a specific test file
-pytest tests/test_validators.py -v
-
-# Run with short summary
-pytest tests/ -q
-```
-
-### Test Structure
-
-```
-tests/
-├── conftest.py              # Shared fixtures (mock DB, test client, VT payloads)
-├── test_validators.py       # IOC format validation tests
-├── test_parser_service.py   # VT response parsing tests
-└── test_api_routes.py       # API endpoint integration tests
-```
-
-### Test Coverage Summary
-
-| Test File | Tests | What's Covered |
-|---|---|---|
-| `test_validators.py` | 30 | Domain, IP, file hash validation — valid cases, edge cases, invalid inputs |
-| `test_parser_service.py` | 19 | Domain/IP/file parsing, common field extraction, normalized_summary, edge cases |
-| `test_api_routes.py` | 11 | Lookup, refresh, health endpoints — success, errors, stored_only mode, HTTP methods |
-| **Total** | **64** | **All pass in < 0.1s** |
-
-### Test Architecture
-
-- **Unit tests** (`test_validators.py`, `test_parser_service.py`): Test pure logic directly, no mocking needed.
-- **Integration tests** (`test_api_routes.py`): Use FastAPI's `TestClient` with mocked services to test request/response handling without real DB or VT calls.
-- **Fixtures** (`conftest.py`): Provides realistic VT response payloads for all 3 IOC types, a mock DB session, and a pre-configured test client.
-
-### Key Test Scenarios
-
-**Validators:**
-- Valid and invalid domain formats (subdomains, hyphens, bare hostnames, IP-as-domain)
-- IPv4 and IPv6 addresses (valid, out-of-range, partial)
-- File hashes — MD5/SHA1/SHA256 (correct length, wrong length, non-hex)
-- Generic `validate_ioc()` dispatcher with unknown types
-
-**Parser:**
-- Full field extraction for each IOC type (domain, IP, file)
-- Datetime serialization regression test (ISO strings, not raw datetime objects)
-- Edge cases: empty payload, missing attributes, unknown IOC type
-
-**API Routes:**
-- Successful lookup with full response shape
-- `stored_only=true` — cache hit and 404 when not found
-- Invalid IOC type → 422
-- Invalid identifier format → 422
-- VT failure → upstream error code forwarded
-- Refresh endpoint POST-only enforcement
-- Health check endpoint
-
----
-
-## Best Practices Followed
-
-### Architecture & Design
-- **Layered Architecture** — Routes → Services → Repositories → Models. Each layer has a single responsibility and is independently testable.
-- **Repository Pattern** — Database operations are isolated in `IOCRepository`, decoupled from business logic.
-- **Strategy Pattern** — Parsers and validators use dispatch dicts (`_SUMMARY_PARSERS`, `_VALIDATORS`) instead of if/elif chains, making extension trivial.
-- **Dependency Injection** — FastAPI's `Depends()` for DB sessions keeps route handlers clean and testable.
-- **Unified API Surface** — Single lookup endpoint with `stored_only` parameter instead of separate endpoints for similar operations.
-
-### Resilience
-- **Graceful Degradation** — Redis failures are caught and logged, never crash the request. The app seamlessly falls back to DB → Provider.
-- **Fail-Safe Caching** — Every cache operation is wrapped in try/except with warning-level logging.
-- **Input Validation** — IOC identifiers are validated before any external call, preventing quota waste on malformed requests.
-
-### Data
-- **Single Source of Truth** — One model, one table for all IOC types. No data duplication.
-- **Auditability** — Complete raw VT responses stored in `raw_payload` JSON for forensic analysis.
-- **Data Freshness Control** — Configurable `DATA_FRESHNESS_HOURS` prevents returning stale data while minimizing API calls.
-
-### Code Quality
-- **Type Hints** — Full type annotations on all function signatures and ORM fields.
-- **Comprehensive Docstrings** — Module, class, and method-level documentation across all files.
-- **No Magic Strings** — All constants centralized in `app/core/constants.py`.
-- **Clean Separation** — No debug print statements, no commented-out code, no unused imports.
-- **Automated Tests** — 64 tests covering validators, parsers, and API routes with < 0.1s execution.
-
----
-
-## Scalability & Flexibility
-
-### Why This Architecture Scales
-
-| Dimension | How It Scales |
-|---|---|
-| **New IOC types** | Add a parser function + validator + VT resource path. Zero schema changes, zero migrations. The `normalized_summary` JSON column absorbs any type-specific fields. |
-| **New providers** | Add a new client class (e.g. `AbuseIPDBClient`). The `provider_name` field on `IOCRecord` already tracks which provider sourced the data. |
-| **High traffic** | Redis cache absorbs repeated lookups. TTL-based expiry prevents stale data. DB freshness check avoids unnecessary VT calls. |
-| **Multiple instances** | Redis and PostgreSQL are shared state — multiple app instances can run behind a load balancer with zero coordination. |
-| **Schema evolution** | Common fields are columns (queryable). Type-specific data is JSON (flexible). New fields can be added to `normalized_summary` without migrations. |
-
-### Extension Points
-
-1. **New IOC type** (e.g. URL):
-   - Add `"url"` to `IOCType.ALL`
-   - Add `_parse_url_summary()` to `parser_service.py`
-   - Add `validate_url()` to `validators.py`
-   - Add `"url": "urls"` to `VT_RESOURCE_PATHS`
-   - **Done.** No migrations, no new tables, no model changes.
-
-2. **New provider** (e.g. AbuseIPDB):
-   - Create `app/clients/abuseipdb_client.py`
-   - Add provider-specific parser
-   - `provider_name` field already supports multi-provider storage
-
-3. **Rate limiting**:
-   - `slowapi` is already in `requirements.txt`
-   - Can be added as middleware or per-route decorator
-
-4. **Background refresh**:
-   - Add Celery/RQ worker to periodically refresh stale records
-   - `updated_at` + `data_freshness_hours` already support staleness detection
+| `DB_HOST` | localhost | PostgreSQL host |
+| `DB_PORT` | 5432 | PostgreSQL port |
+| `DB_NAME` | — | Database name |
+| `DB_USER` | — | Database user |
+| `DB_PASSWORD` | — | Database password |
+| `VT_API_KEY` | — | VirusTotal API key |
+| `VT_MAX_REQS_PER_MIN` | 4 | VT rate limit (free tier: 4, paid: up to 1000) |
+| `REDIS_HOST` | localhost | Redis host |
+| `REDIS_PORT` | 6379 | Redis port |
+| `CACHE_TTL_SECONDS` | 300 | How long trending IOC payloads stay in Redis cache |
+| `DATA_FRESHNESS_HOURS` | 24 | Records older than this are refreshed by Job 3 |
+| `TRENDING_WINDOW_SECONDS` | 3600 | Window T for trending counter (auto-expires) |
+| `TRENDING_THRESHOLD` | 5 | Minimum hits within T to classify as "trending" |
+| `HOT_MISS_THRESHOLD` | 3 | Missing IOC queue score to trigger immediate VT fetch |
+| `COLLECTOR_SEED_INTERVAL_SECONDS` | 300 | Job 1 interval |
+| `COLLECTOR_QUEUE_INTERVAL_SECONDS` | 120 | Job 2 interval |
+| `COLLECTOR_REFRESH_INTERVAL_SECONDS` | 3600 | Job 3 interval |
+| `COLLECT_LIMIT` | 10 | Max IOCs per Job 1 run |
+| `API_RATE_LIMIT` | 30/minute | Per-IP API rate limit |
 
 ---
 
 ## Future Enhancements
 
-| Enhancement | Description |
-|---|---|
-| **Time-Aware Popularity Caching (LRU + LFU)** | An advanced "sliding window" eviction strategy. Instead of caching all entries, only indicators that meet a specific **hit threshold within a configured timespan (T)** are promoted to Redis. This combines frequency (LFU) and recency (LRU) to ensure only currently trending threats consume memory. |
-| **URL IOC type** | Add URL scanning support (VT endpoint: `/urls/{url_id}`) |
-| **Batch lookups** | `POST /api/v1/lookups/batch` accepting multiple IOCs in one request |
-| **Webhook notifications** | Push alerts when a previously benign IOC turns malicious |
-| **Rate limit middleware** | Per-IP and per-API-key rate limiting via `slowapi` |
-| **Background workers** | Celery-based scheduled re-analysis of stale records |
-| **Multi-provider support** | Aggregate data from VT + AbuseIPDB + Shodan + OTX |
-| **User authentication** | JWT/API key auth for multi-tenant usage |
-| **Metrics & monitoring** | Prometheus metrics for cache hit ratio, VT call latency, etc. |
-| **Pagination** | List endpoints with filtering: `GET /api/v1/lookups?ioc_type=domain&page=1` |
-| **Export** | CSV/JSON bulk export of stored IOC records |
+### 1. Authentication-Based Smart Caching
+Implement JWT/OAuth2 authentication for API access. Once a user is authenticated and authorized, the system can:
+- **Build user-specific cache profiles**: If a security analyst repeatedly queries the same set of IOCs (e.g., monitoring a specific threat actor's infrastructure), the system can proactively keep those IOCs in Redis cache, eliminating DB queries entirely for returning users.
+- **Session-aware prefetching**: On login, pre-warm the Redis cache with the user's most frequently accessed IOCs from their query history.
+- **Per-user rate limits**: Differentiate between free-tier and premium users with different `API_RATE_LIMIT` values stored against their auth token.
+- **Audit trail enrichment**: Associate every lookup with an authenticated user ID for compliance and forensic purposes.
 
----
+### 2. Redis High Availability
+- **Redis Sentinel**: Automatic failover for Redis to eliminate the single point of failure. If the primary Redis node crashes, Sentinel promotes a replica within seconds.
+- **Redis Cluster**: Horizontal sharding for when the IOC cache grows beyond single-node memory capacity.
 
-> [!WARNING]
-> **Service Status:** External file hash lookup services (VirusTotal) are currently experiencing intermittent issues or are down. File hash resolutions via the `/lookups/file/{hash}` endpoint may return errors or use older database values if available.
-
-
-## Project Structure
-
-```
-vt_lookup_service/
-├── app/
-│   ├── main.py                          # FastAPI app entrypoint
-│   ├── api/v1/routes/
-│   │   ├── health.py                    # GET  /health
-│   │   ├── lookup.py                    # GET  /lookups/{type}/{value}
-│   │   └── refresh.py                   # POST /refresh/{type}/{value}
-│   ├── clients/
-│   │   └── virustotal_client.py         # VT API v3 async client
-│   ├── core/
-│   │   ├── config.py                    # Pydantic settings (.env)
-│   │   ├── cache.py                     # Redis connection singleton
-│   │   └── constants.py                 # IOCType, LookupSource, LookupStatus
-│   ├── db/
-│   │   ├── base.py                      # SQLAlchemy DeclarativeBase
-│   │   └── session.py                   # Engine + SessionLocal
-│   ├── dependencies/
-│   │   └── db.py                        # get_db() session dependency
-│   ├── models/
-│   │   ├── ioc_record.py                # Generic IOC ORM model
-│   │   ├── external_api_failure_log.py  # Failure audit log
-│   │   ├── lookup_request.py            # Request audit trail
-│   │   └── mixins.py                    # TimestampMixin
-│   ├── repositories/
-│   │   └── ioc_repository.py            # IOCRecord CRUD operations
-│   ├── schemas/
-│   │   ├── ioc.py                       # IOCRecordData, IOCRecordResponse
-│   │   └── error.py                     # ErrorResponse
-│   ├── services/
-│   │   ├── lookup_service.py            # cache → DB → VT resolution
-│   │   ├── refresh_service.py           # always VT (bypass cache)
-│   │   ├── cache_service.py             # Redis read/write/invalidate
-│   │   └── parser_service.py            # VT response → normalized dict
-│   └── utils/
-│       ├── datetime_helpers.py          # unix_to_datetime()
-│       └── validators.py                # domain/ip/hash format validators
-├── tests/
-│   ├── conftest.py                      # Shared fixtures
-│   ├── test_validators.py              # 30 validator tests
-│   ├── test_parser_service.py          # 19 parser tests
-│   └── test_api_routes.py             # 11 API route tests
-├── alembic/                             # Database migrations
-├── requirements.txt
-├── .env                                 # Environment configuration
-└── README.md
+### 3. Docker Compose Deployment
+Single-command deployment of both services + PostgreSQL + Redis:
+```bash
+docker-compose up -d
 ```
 
----
+### 4. WebSocket Push Notifications
+When a user requests an unknown IOC (gets 404), the system could establish a WebSocket connection and push data directly to the client when the collector fetches it — eliminating the need for polling.
 
-## License
-
-This project is for educational and internal use.
+### 5. LRU+LFU Hybrid Cache Eviction
+Replace simple TTL-based cache expiration with a combined recency + frequency eviction strategy, ensuring the most valuable IOCs stay cached even under memory pressure.
